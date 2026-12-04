@@ -118,15 +118,12 @@ impl<G: Gas> Throttler<G> {
         max_allowed_resources: &TotalResources<G>,
         refill_rate: &RefillRatePerMillis<G>,
     ) -> Result<Self, LimitExceeded<G>> {
-        let how_much_to_fill = {
-            let since_last_refill = now
-                .duration_since(self.last_refill)
-                .as_millis()
-                .try_into()
-                .expect("The throttler has not been evicted from the RateLimiter for more than u64::MAX milliseconds. This is a bug");
-
-            refill_rate.mul_by_millis(since_last_refill)
-        };
+        let since_last_refill_ms: u64 = now
+            .duration_since(self.last_refill)
+            .as_millis()
+            .try_into()
+            .expect("The throttler has not been evicted from the RateLimiter for more than u64::MAX milliseconds. This is a bug");
+        let how_much_to_fill = refill_rate.mul_by_millis(since_last_refill_ms);
 
         let total_resource_used_after_refill =
             self.total_resource_used.refill_tokens(&how_much_to_fill);
@@ -134,7 +131,9 @@ impl<G: Gas> Throttler<G> {
 
         Ok(Throttler {
             total_resource_used: total_resource_used_after_refill,
-            last_refill: now,
+            // Advance only by the whole milliseconds refilled: resetting to `now` would drop the
+            // sub-millisecond remainder on every call, so keys hit more than once per ms barely refilled.
+            last_refill: self.last_refill + Duration::from_millis(since_last_refill_ms),
         })
     }
 
@@ -344,6 +343,36 @@ mod tests {
     const MAX_EXECUTION_TIME_MICROS: u64 = 1_000_000;
     const TTL: Duration = Duration::from_millis(1_000_000);
     const MAX_NB_OF_CONCURRENT_USERS: u64 = 10_000;
+
+    #[test]
+    fn sub_millisecond_requests_refill_at_the_configured_rate() {
+        let refill_rate = refill_rate();
+        let unlimited = TotalResources {
+            inner: Resource::max(),
+        };
+        let used = refill_rate.mul_by_millis(1_000);
+        let start = Instant::now();
+        let mut throttler = Throttler {
+            total_resource_used: TotalResources { inner: used },
+            last_refill: start,
+        };
+
+        // 200 requests 500 µs apart span 100 ms, so 100 ms of tokens must be refilled.
+        for i in 1..=200u64 {
+            throttler = throttler
+                .allow_request_and_refill_resource_used(
+                    start + Duration::from_micros(500 * i),
+                    &unlimited,
+                    &refill_rate,
+                )
+                .unwrap();
+        }
+
+        assert_eq!(
+            throttler.total_resource_used.inner,
+            used.saturating_sub(&refill_rate.mul_by_millis(100))
+        );
+    }
 
     #[test]
     fn test_rate_limiter_happy_path() {
