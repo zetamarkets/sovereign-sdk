@@ -28,8 +28,10 @@ pub struct PatchOptions {
     pub sp1_inner_elf: Option<PathBuf>,
     /// SP1 aggregation guest ELF, supplied together with `sp1_inner_elf`.
     pub sp1_outer_elf: Option<PathBuf>,
-    /// `constants.toml` supplying replacement `CHAIN_ID`, `CHAIN_NAME`, and
-    /// `CHAIN_HASH_OVERRIDES`; all other values are ignored.
+    /// `constants.toml` supplying replacement `CHAIN_ID`, `CHAIN_NAME`,
+    /// `CHAIN_HASH_OVERRIDES`, and optional `HYPERLANE_BRIDGE_DOMAIN`,
+    /// `ACCEPT_LEGACY_V0_TXS_UNTIL_HEIGHT`, `BATCH_NAMESPACE`, and `PROOF_NAMESPACE`;
+    /// all other values are ignored.
     pub constants_toml: PathBuf,
     /// Destination directory, which must not already exist.
     pub output_dir: PathBuf,
@@ -60,6 +62,17 @@ pub struct ChainManifest {
     pub chain_hash: HexHash,
     /// Resulting chain-hash override schedule.
     pub chain_hash_overrides: Vec<ChainHashOverrideManifest>,
+    /// Hyperlane bridge domain, when configured in `constants.toml`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hyperlane_bridge_domain: Option<u32>,
+    /// Rollup execution height below which legacy V0 transactions remain accepted.
+    pub accept_legacy_v0_txs_until_height: u64,
+    /// Celestia DA batch namespace (hex-encoded), when configured in `constants.toml`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub batch_namespace: Option<String>,
+    /// Celestia DA proof namespace (hex-encoded), when configured in `constants.toml`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proof_namespace: Option<String>,
 }
 
 /// One preserved historical chain hash.
@@ -258,8 +271,10 @@ fn patch_record_in_place(
     Ok(())
 }
 
-/// Parses `CHAIN_ID`, `CHAIN_NAME`, and `CHAIN_HASH_OVERRIDES` from a full
-/// `constants.toml` file. No other values are read or patched.
+/// Parses patchable chain configuration fields (`CHAIN_ID`, `CHAIN_NAME`,
+/// `CHAIN_HASH_OVERRIDES`, and optional `HYPERLANE_BRIDGE_DOMAIN`,
+/// `ACCEPT_LEGACY_V0_TXS_UNTIL_HEIGHT`, `BATCH_NAMESPACE`, and `PROOF_NAMESPACE`) from a
+/// full `constants.toml` file. No other values are read or patched.
 pub fn parse_constants_toml(bytes: &[u8]) -> Result<ChainConfig> {
     let text = std::str::from_utf8(bytes).context("constants.toml is not valid UTF-8")?;
     parse_chain_config_toml(text).map_err(anyhow::Error::msg)
@@ -426,6 +441,10 @@ pub fn build_bundle(options: &PatchOptions) -> Result<PatchManifest> {
                     grace_period: item.grace_period,
                 })
                 .collect(),
+            hyperlane_bridge_domain: replacement.hyperlane_bridge_domain,
+            accept_legacy_v0_txs_until_height: replacement.accept_legacy_v0_txs_until_height,
+            batch_namespace: encode_optional_hex(replacement.batch_namespace.as_deref()),
+            proof_namespace: encode_optional_hex(replacement.proof_namespace.as_deref()),
         },
         artifacts: artifact_manifests,
         sp1,
@@ -452,6 +471,14 @@ pub fn build_bundle(options: &PatchOptions) -> Result<PatchManifest> {
         None,
     )?;
     Ok(manifest)
+}
+
+fn encode_optional_hex(bytes: Option<&[u8]>) -> Option<String> {
+    bytes.map(|bytes| {
+        bytes
+            .iter()
+            .fold("0x".to_owned(), |acc, byte| format!("{acc}{byte:02x}"))
+    })
 }
 
 fn load_patch_target(input: &Path, output: PathBuf, role: ArtifactRole) -> Result<PatchTarget> {

@@ -248,6 +248,58 @@ struct ChainConfigToml {
     chain_name: MaybeConst<String>,
     #[serde(rename = "CHAIN_HASH_OVERRIDES")]
     chain_hash_overrides: MaybeConst<Vec<ChainHashOverrideToml>>,
+    #[serde(rename = "HYPERLANE_BRIDGE_DOMAIN", default)]
+    hyperlane_bridge_domain: Option<MaybeConst<u32>>,
+    #[serde(rename = "ACCEPT_LEGACY_V0_TXS_UNTIL_HEIGHT", default)]
+    accept_legacy_v0_txs_until_height: Option<MaybeConst<u64>>,
+    #[serde(rename = "BATCH_NAMESPACE", default)]
+    batch_namespace: Option<MaybeConst<NamespaceToml>>,
+    #[serde(rename = "PROOF_NAMESPACE", default)]
+    proof_namespace: Option<MaybeConst<NamespaceToml>>,
+}
+
+#[cfg(feature = "toml")]
+#[derive(serde::Deserialize)]
+#[serde(
+    untagged,
+    expecting = "a byte array, `{ byte_string = ... }`, or `{ hex = ... }`"
+)]
+enum NamespaceToml {
+    Bytes(Vec<u8>),
+    ByteString(ByteStringToml),
+    Hex(HexToml),
+}
+
+#[cfg(feature = "toml")]
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ByteStringToml {
+    byte_string: String,
+}
+
+#[cfg(feature = "toml")]
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HexToml {
+    hex: String,
+}
+
+#[cfg(feature = "toml")]
+impl NamespaceToml {
+    fn resolve(self) -> Result<Vec<u8>, String> {
+        match self {
+            NamespaceToml::Bytes(bytes) => Ok(bytes),
+            NamespaceToml::ByteString(table) => Ok(table.byte_string.into_bytes()),
+            NamespaceToml::Hex(table) => {
+                let encoded = table
+                    .hex
+                    .strip_prefix("0x")
+                    .or_else(|| table.hex.strip_prefix("0X"))
+                    .unwrap_or(&table.hex);
+                hex::decode(encoded).map_err(|error| format!("invalid hex namespace: {error}"))
+            }
+        }
+    }
 }
 
 /// A TOML value that is written either bare (`CHAIN_ID = 4321`) or in the `{ const = ... }`
@@ -327,28 +379,52 @@ fn resolve_chain_hash_overrides(
         .collect()
 }
 
-/// Parses the patchable chain identity values from a complete `constants.toml` document.
+/// Parses the patchable chain configuration values from a complete `constants.toml` document.
 ///
-/// Values outside `CHAIN_ID`, `CHAIN_NAME`, and `CHAIN_HASH_OVERRIDES` are ignored, but all
-/// three keys must be present. Each value may use either the bare or the `{ const = ... }`
-/// form.
+/// `CHAIN_ID`, `CHAIN_NAME`, and `CHAIN_HASH_OVERRIDES` are required; optional patchable fields
+/// (`HYPERLANE_BRIDGE_DOMAIN`, `ACCEPT_LEGACY_V0_TXS_UNTIL_HEIGHT`, `BATCH_NAMESPACE`,
+/// `PROOF_NAMESPACE`) default cleanly when omitted. Each value may use either the bare or the
+/// `{ const = ... }` form.
 #[cfg(feature = "toml")]
 pub fn parse_chain_config_toml(input: &str) -> Result<ChainConfig, String> {
     let value: toml::Value = toml::from_str(input).map_err(|error| error.to_string())?;
     parse_chain_config_value(value)
 }
 
-/// Parses the patchable chain identity values from an already-parsed `constants.toml`
+/// Parses the patchable chain configuration values from an already-parsed `constants.toml`
 /// document. See [`parse_chain_config_toml`].
 #[cfg(feature = "toml")]
 pub fn parse_chain_config_value(value: toml::Value) -> Result<ChainConfig, String> {
     let input: ConstantsToml = value.try_into().map_err(|error| error.to_string())?;
+    let batch_namespace = input
+        .constants
+        .batch_namespace
+        .map(|ns| ns.into_inner().resolve())
+        .transpose()
+        .map_err(|error| format!("BATCH_NAMESPACE: {error}"))?;
+    let proof_namespace = input
+        .constants
+        .proof_namespace
+        .map(|ns| ns.into_inner().resolve())
+        .transpose()
+        .map_err(|error| format!("PROOF_NAMESPACE: {error}"))?;
     let config = ChainConfig {
         chain_id: input.constants.chain_id.into_inner(),
         chain_name: input.constants.chain_name.into_inner(),
         chain_hash_overrides: resolve_chain_hash_overrides(
             &input.constants.chain_hash_overrides.into_inner(),
         )?,
+        hyperlane_bridge_domain: input
+            .constants
+            .hyperlane_bridge_domain
+            .map(MaybeConst::into_inner),
+        accept_legacy_v0_txs_until_height: input
+            .constants
+            .accept_legacy_v0_txs_until_height
+            .map(MaybeConst::into_inner)
+            .unwrap_or(0),
+        batch_namespace,
+        proof_namespace,
     };
     validate_chain_config(&config).map_err(|error| error.to_string())?;
     Ok(config)
@@ -384,7 +460,7 @@ impl ChainHashOverride {
 /// Magic prefix of a patchable chain-configuration record.
 pub const CHAIN_CONFIG_MAGIC: [u8; 16] = *b"SOV_CHAIN_CONFIG";
 /// Version of the patchable chain-configuration payload.
-pub const CHAIN_CONFIG_VERSION: u32 = 1;
+pub const CHAIN_CONFIG_VERSION: u32 = 2;
 /// Capacity reserved for the Borsh chain-configuration payload.
 pub const CHAIN_CONFIG_PAYLOAD_CAPACITY: usize = 8192;
 /// Total fixed byte length of a patchable chain-configuration record.
@@ -392,10 +468,12 @@ pub const CHAIN_CONFIG_RECORD_SIZE: usize =
     BINARY_SECTION_HEADER_LEN + CHAIN_CONFIG_PAYLOAD_CAPACITY;
 /// Maximum UTF-8 byte length of a chain name.
 pub const CHAIN_CONFIG_MAX_NAME_LEN: usize = 256;
+/// Maximum byte length of a DA namespace.
+pub const CHAIN_CONFIG_MAX_NAMESPACE_LEN: usize = 256;
 /// Maximum number of chain hash overrides in one record.
 pub const CHAIN_CONFIG_MAX_OVERRIDES: usize = 64;
 /// Domain separator used by the chain-configuration record digest.
-pub const CHAIN_CONFIG_DIGEST_DOMAIN: &[u8] = b"SOV_CHAIN_CONFIG_V1";
+pub const CHAIN_CONFIG_DIGEST_DOMAIN: &[u8] = b"SOV_CHAIN_CONFIG_V2";
 
 const CHAIN_CONFIG_SPEC: BinarySectionSpec = BinarySectionSpec::new(
     CHAIN_CONFIG_MAGIC,
@@ -413,6 +491,14 @@ pub struct ChainConfig {
     pub chain_name: String,
     /// Historical schema hashes selected by rollup height.
     pub chain_hash_overrides: Vec<ChainHashOverride>,
+    /// Hyperlane bridge domain identifier, when configured in `constants.toml`.
+    pub hyperlane_bridge_domain: Option<u32>,
+    /// Rollup execution height below which legacy V0 transactions remain accepted.
+    pub accept_legacy_v0_txs_until_height: u64,
+    /// Celestia DA batch namespace bytes, when configured in `constants.toml`.
+    pub batch_namespace: Option<Vec<u8>>,
+    /// Celestia DA proof namespace bytes, when configured in `constants.toml`.
+    pub proof_namespace: Option<Vec<u8>>,
 }
 
 /// Error returned when encoding, decoding, or validating a chain-configuration record.
@@ -463,6 +549,16 @@ pub enum ChainConfigError {
         /// Start of the next range.
         next_start: u64,
     },
+    /// A DA namespace exceeds [`CHAIN_CONFIG_MAX_NAMESPACE_LEN`].
+    #[error("{field} is {actual} bytes, exceeding the {max} byte limit")]
+    NamespaceTooLong {
+        /// Constants key name.
+        field: &'static str,
+        /// Actual byte length.
+        actual: usize,
+        /// Maximum permitted byte length.
+        max: usize,
+    },
 }
 
 /// Encodes a chain configuration into the shared fixed-size binary-section format.
@@ -497,6 +593,20 @@ fn validate_chain_config(config: &ChainConfig) -> Result<(), ChainConfigError> {
             actual: config.chain_hash_overrides.len(),
             max: CHAIN_CONFIG_MAX_OVERRIDES,
         });
+    }
+    for (field, value) in [
+        ("BATCH_NAMESPACE", config.batch_namespace.as_deref()),
+        ("PROOF_NAMESPACE", config.proof_namespace.as_deref()),
+    ] {
+        if let Some(bytes) = value {
+            if bytes.len() > CHAIN_CONFIG_MAX_NAMESPACE_LEN {
+                return Err(ChainConfigError::NamespaceTooLong {
+                    field,
+                    actual: bytes.len(),
+                    max: CHAIN_CONFIG_MAX_NAMESPACE_LEN,
+                });
+            }
+        }
     }
 
     validate_chain_hash_overrides(&config.chain_hash_overrides)

@@ -6,6 +6,10 @@ fn config_record() -> ChainConfig {
         chain_id: 4321,
         chain_name: "old-chain".to_owned(),
         chain_hash_overrides: Vec::new(),
+        hyperlane_bridge_domain: None,
+        accept_legacy_v0_txs_until_height: 0,
+        batch_namespace: None,
+        proof_namespace: None,
     }
 }
 
@@ -106,6 +110,10 @@ fn constants_toml_supplies_all_patchable_values() {
 CHAIN_ID = 54321
 CHAIN_NAME = "new-chain"
 CHAIN_HASH_OVERRIDES = [{{ start_height = 0, end_height = 1200, chain_hash = "{hash}", grace_period = 300 }}]
+HYPERLANE_BRIDGE_DOMAIN = 5556
+ACCEPT_LEGACY_V0_TXS_UNTIL_HEIGHT = 430_000
+BATCH_NAMESPACE = {{ byte_string = "bltbatch-t" }}
+PROOF_NAMESPACE = {{ hex = "0x626c7470726f6f662d74" }}
 UNRELATED_CONSTANT = 7
 
 [gas]
@@ -124,6 +132,10 @@ another_unrelated_value = 1
                 chain_hash,
                 grace_period: 300,
             }],
+            hyperlane_bridge_domain: Some(5556),
+            accept_legacy_v0_txs_until_height: 430_000,
+            batch_namespace: Some(b"bltbatch-t".to_vec()),
+            proof_namespace: Some(b"bltproof-t".to_vec()),
         }
     );
 }
