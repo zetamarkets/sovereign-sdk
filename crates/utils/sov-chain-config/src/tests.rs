@@ -19,6 +19,10 @@ fn record() -> ChainConfig {
         chain_id: 4321,
         chain_name: "A variable length chain name".to_owned(),
         chain_hash_overrides: vec![hash_override(0, 100, 1), hash_override(100, 200, 2)],
+        hyperlane_bridge_domain: Some(5555),
+        accept_legacy_v0_txs_until_height: 430_000,
+        batch_namespace: Some(b"bltbatch-m".to_vec()),
+        proof_namespace: Some(b"bltproof-m".to_vec()),
     }
 }
 
@@ -119,6 +123,46 @@ fn toml_parser_accepts_const_value_form() {
     .unwrap();
     assert_eq!(config.chain_id, 4321);
     assert_eq!(config.chain_name, "TestChain");
+    assert_eq!(config.hyperlane_bridge_domain, None);
+    assert_eq!(config.accept_legacy_v0_txs_until_height, 0);
+    assert_eq!(config.batch_namespace, None);
+    assert_eq!(config.proof_namespace, None);
+}
+
+#[cfg(feature = "toml")]
+#[test]
+fn toml_parser_reads_optional_fields_and_namespaces() {
+    let config = parse_chain_config_toml(
+        r#"
+[constants]
+CHAIN_ID = 4322
+CHAIN_NAME = "TestChain"
+CHAIN_HASH_OVERRIDES = []
+HYPERLANE_BRIDGE_DOMAIN = 5556
+ACCEPT_LEGACY_V0_TXS_UNTIL_HEIGHT = { const = 430_000 }
+BATCH_NAMESPACE = { const = { byte_string = "bltbatch-t" } }
+PROOF_NAMESPACE = { hex = "0x626c7470726f6f662d74" }
+"#,
+    )
+    .unwrap();
+    assert_eq!(config.hyperlane_bridge_domain, Some(5556));
+    assert_eq!(config.accept_legacy_v0_txs_until_height, 430_000);
+    assert_eq!(config.batch_namespace, Some(b"bltbatch-t".to_vec()));
+    assert_eq!(config.proof_namespace, Some(b"bltproof-t".to_vec()));
+}
+
+#[test]
+fn rejects_oversized_namespace() {
+    let mut record = record();
+    record.batch_namespace = Some(vec![1; CHAIN_CONFIG_MAX_NAMESPACE_LEN + 1]);
+    let error = encode_chain_config_record(&record).unwrap_err();
+    assert!(matches!(
+        error,
+        ChainConfigError::NamespaceTooLong {
+            field: "BATCH_NAMESPACE",
+            ..
+        }
+    ));
 }
 
 #[cfg(feature = "toml")]
