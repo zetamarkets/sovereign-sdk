@@ -7,6 +7,7 @@ use anyhow::{anyhow, Result};
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::ops::{Deref, DerefMut};
 use std::time::Duration;
 
 use super::{DbBackend, ReadBlob, SnapshotData, StoredBlob};
@@ -19,9 +20,9 @@ use sov_blob_sender::BlobInternalId;
 use sov_blob_storage::SequenceNumber;
 use sov_full_node_configs::sequencer::PostgresConfig;
 use sov_modules_api::{FullyBakedTx, TxHash};
+use sqlx::pool::PoolConnection;
 use sqlx::postgres::{PgPool, PgPoolOptions};
-use sqlx::FromRow;
-use sqlx::{PgConnection, Postgres};
+use sqlx::{Connection, Executor, FromRow, PgConnection, Postgres};
 use time::OffsetDateTime;
 
 // Re-export for internal use
@@ -67,20 +68,70 @@ macro_rules! run_with_retries {
     };
 }
 
+// Match `da/postgres`: drop dead peers in ~25s on the server instead of hours.
+const KEEPALIVES: &str = "SET tcp_keepalives_idle = 10; \
+                          SET tcp_keepalives_interval = 5; \
+                          SET tcp_keepalives_count = 3";
+
 // Without this, a query on a connection that stopped answering never returns, and the caller
 // never reaches the retry in `run_with_retries!`.
 const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
+// Wider bound for startup snapshot reads over many unpruned blobs.
+const READ_QUERY_TIMEOUT: Duration = Duration::from_secs(30);
+
+async fn with_timeout<T, E: From<io::Error>>(
+    timeout: Duration,
+    query: impl Future<Output = Result<T, E>>,
+) -> Result<T, E> {
+    match tokio::time::timeout(timeout, query).await {
+        Ok(result) => result,
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("Postgres query did not finish within {timeout:?}"),
+        )
+        .into()),
+    }
+}
 
 async fn with_query_timeout<T, E: From<io::Error>>(
     query: impl Future<Output = Result<T, E>>,
 ) -> Result<T, E> {
-    match tokio::time::timeout(QUERY_TIMEOUT, query).await {
-        Ok(result) => result,
-        Err(_) => Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            format!("Postgres query did not finish within {QUERY_TIMEOUT:?}"),
-        )
-        .into()),
+    with_timeout(QUERY_TIMEOUT, query).await
+}
+
+// Closes the connection instead of returning it to the pool when dropped on timeout
+// or cancellation, avoiding `return_to_pool`'s unbounded ping.
+struct CloseOnDropConn(Option<PoolConnection<Postgres>>);
+
+impl CloseOnDropConn {
+    fn new(conn: PoolConnection<Postgres>) -> Self {
+        Self(Some(conn))
+    }
+
+    fn keep(mut self) {
+        let _ = self.0.take();
+    }
+}
+
+impl Deref for CloseOnDropConn {
+    type Target = PgConnection;
+
+    fn deref(&self) -> &Self::Target {
+        self.0.as_deref().expect("connection not yet released")
+    }
+}
+
+impl DerefMut for CloseOnDropConn {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0.as_deref_mut().expect("connection not yet released")
+    }
+}
+
+impl Drop for CloseOnDropConn {
+    fn drop(&mut self) {
+        if let Some(mut conn) = self.0.take() {
+            conn.close_on_drop();
+        }
     }
 }
 
@@ -106,6 +157,9 @@ impl PostgresBackend {
             // that acknowledges a transaction. A dead connection fails its query and is retried.
             PgPoolOptions::default()
                 .test_before_acquire(false)
+                .after_connect(|conn, _| {
+                    Box::pin(async move { conn.execute(KEEPALIVES).await.map(|_| ()) })
+                })
                 .connect(connection_string),
             "postgres_db_backend_connect"
         )?;
@@ -212,7 +266,7 @@ impl PostgresBackend {
         let stored_blob = borsh::from_slice(&stored_blob_serialized)?;
 
         match self
-            .read_blob(sequence_number, stored_blob, connection, true)
+            .read_blob(sequence_number, stored_blob, connection, with_retries)
             .await?
         {
             ReadBlob::Batch(batch) => Ok(Some(batch)),
@@ -224,7 +278,8 @@ impl PostgresBackend {
     /// Read all the current data as a single transaction. We have to attempt the whole transaction atomically,
     /// which is why this is wrapped in a helper function and any nested helpers have their retries disabled.
     async fn current_data_transaction(&self) -> Result<DbReadOutcome<SnapshotData>> {
-        let mut tx = self.pool.begin().await?;
+        let mut conn = CloseOnDropConn::new(self.pool.acquire().await?);
+        let mut tx = conn.begin().await?;
         let maybe_leader = self.get_sequencer_leader_inner(&mut tx).await?;
 
         if !self.is_leader(&maybe_leader) {
@@ -261,11 +316,34 @@ impl PostgresBackend {
             .await?;
 
         tx.commit().await?;
+        conn.keep();
 
         Ok(DbReadOutcome::Success(SnapshotData {
             completed_blobs,
             in_progress_batch,
         }))
+    }
+
+    async fn read_in_progress_batch_transaction(
+        &self,
+    ) -> anyhow::Result<DbReadOutcome<Option<InProgressBatch>>> {
+        let mut conn = CloseOnDropConn::new(self.pool.acquire().await?);
+        let mut tx = conn.begin().await?;
+        let maybe_leader = self.get_sequencer_leader_inner(&mut tx).await?;
+
+        if !self.is_leader(&maybe_leader) {
+            return Ok(DbReadOutcome::AbortedBecauseReplica {
+                db_leader: maybe_leader,
+            });
+        }
+
+        let res = self
+            .read_in_progress_batch_with_connection(&mut tx, false)
+            .await?;
+        tx.commit().await?;
+        conn.keep();
+
+        Ok(DbReadOutcome::Success(res))
     }
 
     /// Sends a heartbeat to update this node's registration and optionally compete for leadership.
@@ -281,7 +359,7 @@ impl PostgresBackend {
     ) -> anyhow::Result<Option<SequencerLeader>> {
         run_with_retries!(
             &self.backoff_policy,
-            self.heartbeat_in_tx(config),
+            with_query_timeout(self.heartbeat_in_tx(config)),
             "postgres_db_backend_heartbeat"
         )
     }
@@ -290,7 +368,8 @@ impl PostgresBackend {
         &self,
         config: Option<LeaderElectionConfig>,
     ) -> anyhow::Result<Option<SequencerLeader>> {
-        let mut tx: sqlx::Transaction<'_, Postgres> = self.pool.begin().await?;
+        let mut conn = CloseOnDropConn::new(self.pool.acquire().await?);
+        let mut tx = conn.begin().await?;
         let result = if let Some(config) = config {
             self.try_update_leader_inner(&mut tx, config.leader_timeout(), config.grace_period())
                 .await?
@@ -299,6 +378,7 @@ impl PostgresBackend {
         };
         self.upsert_node_registration_inner(&mut tx).await?;
         tx.commit().await?;
+        conn.keep();
         Ok(result)
     }
 
@@ -377,10 +457,12 @@ impl PostgresBackend {
     /// routing to this node within milliseconds instead of waiting for staleness. Idempotent
     /// (deleting an already-missing row is a no-op) and only ever deletes *this* node's row.
     pub(crate) async fn deregister_node_on_shutdown(&self) -> anyhow::Result<()> {
+        let mut conn = CloseOnDropConn::new(self.pool.acquire().await?);
         sqlx::query("DELETE FROM nodes WHERE node_id = $1")
             .bind(&self.node_id)
-            .execute(&self.pool)
+            .execute(&mut *conn)
             .await?;
+        conn.keep();
         Ok(())
     }
 
@@ -388,7 +470,8 @@ impl PostgresBackend {
         &self,
         prune_up_to_including: SequenceNumber,
     ) -> anyhow::Result<DbReadOutcome<()>> {
-        let mut tx = self.pool.begin().await?;
+        let mut conn = CloseOnDropConn::new(self.pool.acquire().await?);
+        let mut tx = conn.begin().await?;
         let prune_up_to_including: i64 = prune_up_to_including.saturating_add(1).try_into()?;
 
         let result = sqlx::query(
@@ -413,6 +496,7 @@ impl PostgresBackend {
             }
         }
         tx.commit().await?;
+        conn.keep();
         Ok(DbReadOutcome::Success(()))
     }
 
@@ -448,13 +532,16 @@ impl DbBackend for PostgresBackend {
             visible_slots_to_advance: batch_to_store.visible_slots_to_advance,
         })?;
 
+        let sequence_number = i64::try_from(batch_to_store.sequence_number)?;
+
         // Compound CTE statement to avoid multiple roundtrips.
         // ON CONFLICT makes both inserts idempotent so retries after
         // a successful-but-unacknowledged write are harmless.
         let result = run_with_retries!(
             &self.backoff_policy,
-            with_query_timeout(
-                sqlx::query(
+            with_query_timeout(async {
+                let mut conn = CloseOnDropConn::new(self.pool.acquire().await?);
+                let res = sqlx::query(
                     "
             WITH batch_insert AS (
                 INSERT INTO in_progress_batch (sequence_number, borsh_value)
@@ -471,13 +558,16 @@ impl DbBackend for PostgresBackend {
             ON CONFLICT (sequence_number, event_type)
                 WHERE event_type IN ('batch_start', 'batch_end', 'new_proof')
             DO UPDATE SET data = EXCLUDED.data;
-            "
+            ",
                 )
-                .bind(i64::try_from(batch_to_store.sequence_number)?)
+                .bind(sequence_number)
                 .bind::<&[u8]>(blob_data.as_ref())
                 .bind(&self.node_id)
-                .execute(&self.pool)
-            ),
+                .execute(&mut *conn)
+                .await?;
+                conn.keep();
+                Ok::<_, sqlx::Error>(res)
+            }),
             "postgres_db_backend_begin_rollup_block"
         )?;
 
@@ -510,11 +600,12 @@ impl DbBackend for PostgresBackend {
             .collect::<Vec<_>>();
         let txs_refs: Vec<&[u8]> = txs.iter().map(|t| t.as_slice()).collect();
 
-        let result =
-            run_with_retries!(
+        let result = run_with_retries!(
             &self.backoff_policy,
-            with_query_timeout(sqlx::query::<Postgres>(
-                "INSERT INTO events (sequence_number, event_type, index_in_batch, hash, data)
+            with_query_timeout(async {
+                let mut conn = CloseOnDropConn::new(self.pool.acquire().await?);
+                let res = sqlx::query::<Postgres>(
+                    "INSERT INTO events (sequence_number, event_type, index_in_batch, hash, data)
                 SELECT *
                     FROM UNNEST(
                     $1::bigint[],
@@ -526,15 +617,19 @@ impl DbBackend for PostgresBackend {
                 WHERE is_leader($6)
                 ON CONFLICT (sequence_number, index_in_batch)
                     WHERE event_type = 'transaction'
-                DO UPDATE SET data = EXCLUDED.data;"
-            )
-            .bind(&sequence_number[..])
-            .bind(&event_types[..])
-            .bind(&tx_indexes[..])
-            .bind(&hashes[..])
-            .bind(&txs_refs[..])
-            .bind(&self.node_id)
-            .execute(&self.pool)),
+                DO UPDATE SET data = EXCLUDED.data;",
+                )
+                .bind(&sequence_number[..])
+                .bind(&event_types[..])
+                .bind(&tx_indexes[..])
+                .bind(&hashes[..])
+                .bind(&txs_refs[..])
+                .bind(&self.node_id)
+                .execute(&mut *conn)
+                .await?;
+                conn.keep();
+                Ok::<_, sqlx::Error>(res)
+            }),
             "postgres_db_backend_add_tx"
         )?;
 
@@ -555,25 +650,32 @@ impl DbBackend for PostgresBackend {
         tx: FullyBakedTx,
         hash: TxHash,
     ) -> anyhow::Result<(), DbError> {
+        let sequence_number = i64::try_from(sequence_number)?;
+        let tx_index_within_batch = i64::try_from(tx_index_within_batch)?;
         // Serialize the full FullyBakedTx (including sequencing_data) to preserve metadata
         let tx_serialized = borsh::to_vec(&tx)?;
-        let result =
-            run_with_retries!(
+        let result = run_with_retries!(
             &self.backoff_policy,
-            with_query_timeout(sqlx::query::<Postgres>(
-                "INSERT INTO events (sequence_number, event_type, index_in_batch, hash, data)
+            with_query_timeout(async {
+                let mut conn = CloseOnDropConn::new(self.pool.acquire().await?);
+                let res = sqlx::query::<Postgres>(
+                    "INSERT INTO events (sequence_number, event_type, index_in_batch, hash, data)
                     SELECT $1, 'transaction', $2, $3, $4
                 WHERE is_leader($5)
                 ON CONFLICT (sequence_number, index_in_batch)
                     WHERE event_type = 'transaction'
                 DO UPDATE SET data = EXCLUDED.data;",
-            )
-            .bind(i64::try_from(sequence_number)?)
-            .bind(i64::try_from(tx_index_within_batch)?)
-            .bind::<&[u8]>(hash.as_ref())
-            .bind(&tx_serialized)
-            .bind(&self.node_id)
-            .execute(&self.pool)),
+                )
+                .bind(sequence_number)
+                .bind(tx_index_within_batch)
+                .bind::<&[u8]>(hash.as_ref())
+                .bind(&tx_serialized)
+                .bind(&self.node_id)
+                .execute(&mut *conn)
+                .await?;
+                conn.keep();
+                Ok::<_, sqlx::Error>(res)
+            }),
             "postgres_db_backend_add_tx"
         )?;
 
@@ -588,7 +690,7 @@ impl DbBackend for PostgresBackend {
     }
 
     async fn end_rollup_block(&mut self, cached: BatchToStore) -> Result<(), DbError> {
-        let sequence_number = cached.sequence_number;
+        let sequence_number = i64::try_from(cached.sequence_number)?;
         let stored_blob: StoredBlob = cached.into();
         let blob_data = borsh::to_vec(&stored_blob)?;
 
@@ -598,8 +700,9 @@ impl DbBackend for PostgresBackend {
         // (or upsert) the batch_end event even though in_progress_batch is already gone.
         let result = run_with_retries!(
             &self.backoff_policy,
-            with_query_timeout(
-                sqlx::query(
+            with_query_timeout(async {
+                let mut conn = CloseOnDropConn::new(self.pool.acquire().await?);
+                let res = sqlx::query(
                     "WITH leader_check AS (
                     SELECT 1 WHERE is_leader($3)
                 ),
@@ -615,11 +718,14 @@ impl DbBackend for PostgresBackend {
                     WHERE event_type IN ('batch_start', 'batch_end', 'new_proof')
                 DO UPDATE SET data = EXCLUDED.data",
                 )
-                .bind(i64::try_from(sequence_number)?)
+                .bind(sequence_number)
                 .bind::<&[u8]>(blob_data.as_ref())
                 .bind(&self.node_id)
-                .execute(&self.pool)
-            ),
+                .execute(&mut *conn)
+                .await?;
+                conn.keep();
+                Ok::<_, sqlx::Error>(res)
+            }),
             "postgres_db_backend_end_rollup_block"
         )?;
 
@@ -650,22 +756,22 @@ impl DbBackend for PostgresBackend {
         Ok(())
     }
     async fn read_in_progress_batch(&self) -> anyhow::Result<Option<InProgressBatch>, DbError> {
-        let mut tx = self.pool.begin().await?;
-        let maybe_leader = self.get_sequencer_leader_inner(&mut tx).await?;
+        let res = run_with_retries!(
+            &self.backoff_policy,
+            with_timeout(
+                READ_QUERY_TIMEOUT,
+                self.read_in_progress_batch_transaction()
+            ),
+            "postgres_db_backend_read_in_progress_batch"
+        )?;
 
-        if !self.is_leader(&maybe_leader) {
-            return Err(DbError::ReplicaDisallowed {
+        match res {
+            DbReadOutcome::Success(batch) => Ok(batch),
+            DbReadOutcome::AbortedBecauseReplica { .. } => Err(DbError::ReplicaDisallowed {
                 self_node_id: self.node_id.clone(),
                 operation: FailedOperation::ReadBatch,
-            });
+            }),
         }
-
-        let res = self
-            .read_in_progress_batch_with_connection(&mut tx, true)
-            .await;
-        tx.commit().await?;
-
-        Ok(res?)
     }
 
     async fn add_proof_blob(
@@ -674,6 +780,7 @@ impl DbBackend for PostgresBackend {
         blob_id: BlobInternalId,
         data: PreferredProofDataBytes,
     ) -> Result<(), DbError> {
+        let sequence_number = i64::try_from(sequence_number)?;
         let blob_data = borsh::to_vec(&StoredBlob::Proof {
             data: data.0,
             blob_id,
@@ -684,8 +791,9 @@ impl DbBackend for PostgresBackend {
         // a successful-but-unacknowledged write are harmless.
         let result = run_with_retries!(
             &self.backoff_policy,
-            with_query_timeout(
-                sqlx::query(
+            with_query_timeout(async {
+                let mut conn = CloseOnDropConn::new(self.pool.acquire().await?);
+                let res = sqlx::query(
                     "
                 WITH blob_insert AS (
                     INSERT INTO proof_blobs (sequence_number, borsh_value)
@@ -702,11 +810,14 @@ impl DbBackend for PostgresBackend {
                     WHERE event_type IN ('batch_start', 'batch_end', 'new_proof')
                 DO UPDATE SET data = EXCLUDED.data",
                 )
-                .bind(i64::try_from(sequence_number)?)
+                .bind(sequence_number)
                 .bind::<&[u8]>(blob_data.as_ref())
                 .bind(&self.node_id)
-                .execute(&self.pool)
-            ),
+                .execute(&mut *conn)
+                .await?;
+                conn.keep();
+                Ok::<_, sqlx::Error>(res)
+            }),
             "postgres_db_backend_add_proof_blob"
         )?;
 
@@ -723,7 +834,7 @@ impl DbBackend for PostgresBackend {
     async fn current_data(&self) -> anyhow::Result<SnapshotData, DbError> {
         let res = run_with_retries!(
             &self.backoff_policy,
-            self.current_data_transaction(),
+            with_timeout(READ_QUERY_TIMEOUT, self.current_data_transaction()),
             "postgres_db_backend_current_data"
         )?;
 

@@ -392,3 +392,114 @@ async fn a_query_that_never_answers_fails_with_a_retryable_error() {
     let result: Result<(), sqlx::Error> = with_query_timeout(std::future::pending()).await;
     assert!(matches!(result, Err(sqlx::Error::Io(e)) if e.kind() == io::ErrorKind::TimedOut));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_connect_sets_tcp_keepalives() {
+    let Some(postgres) = setup_test_postgres().await else {
+        return;
+    };
+
+    let db = DB::new(
+        &postgres,
+        String::from("node_id_keepalives"),
+        ConfiguredNodeRole::Leader,
+    )
+    .await;
+
+    for (query, expected) in [
+        ("SHOW tcp_keepalives_idle", "10"),
+        ("SHOW tcp_keepalives_interval", "5"),
+        ("SHOW tcp_keepalives_count", "3"),
+    ] {
+        let value: String = sqlx::query_scalar(query)
+            .fetch_one(&db.backend.pool)
+            .await
+            .unwrap();
+        assert_eq!(value, expected, "unexpected result for {query}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_timed_out_query_closes_connection_instead_of_leaking_pool_slot() {
+    let Some(postgres) = setup_test_postgres().await else {
+        return;
+    };
+
+    let config = config_from_postgres_container(
+        &postgres,
+        String::from("node_id_pool_slot"),
+        ConfiguredNodeRole::Leader,
+    )
+    .await
+    .unwrap();
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .test_before_acquire(false)
+        .connect(&config.postgres_connection_string)
+        .await
+        .unwrap();
+
+    let result: Result<(), sqlx::Error> = with_timeout(Duration::from_millis(100), async {
+        let mut conn = CloseOnDropConn::new(pool.acquire().await?);
+        sqlx::query("SELECT pg_sleep(5)")
+            .execute(&mut *conn)
+            .await?;
+        conn.keep();
+        Ok(())
+    })
+    .await;
+    assert!(matches!(result, Err(sqlx::Error::Io(e)) if e.kind() == io::ErrorKind::TimedOut));
+
+    let value: i32 = with_timeout(Duration::from_secs(2), async {
+        let mut conn = CloseOnDropConn::new(pool.acquire().await?);
+        let value: i32 = sqlx::query_scalar("SELECT 1").fetch_one(&mut *conn).await?;
+        conn.keep();
+        Ok::<_, sqlx::Error>(value)
+    })
+    .await
+    .expect("pool slot should be freed after timed-out connection closes on drop");
+    assert_eq!(value, 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_heartbeat_times_out_when_table_is_locked() {
+    let Some(postgres) = setup_test_postgres().await else {
+        return;
+    };
+
+    let db = DB::new(
+        &postgres,
+        String::from("node_id_heartbeat_timeout"),
+        ConfiguredNodeRole::Leader,
+    )
+    .await;
+
+    let mut locker = db.backend.pool.acquire().await.unwrap();
+    let mut lock_tx = locker.begin().await.unwrap();
+    sqlx::query("LOCK TABLE sequencer_leader IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock_tx)
+        .await
+        .unwrap();
+
+    let err = with_timeout(
+        Duration::from_millis(150),
+        db.backend.heartbeat_in_tx(Some(db.election_config)),
+    )
+    .await
+    .expect_err("heartbeat should time out while sequencer_leader is locked");
+    assert!(
+        err.downcast_ref::<io::Error>()
+            .is_some_and(|e| e.kind() == io::ErrorKind::TimedOut),
+        "unexpected error: {err:?}"
+    );
+
+    lock_tx.rollback().await.unwrap();
+    drop(locker);
+
+    let leader = db
+        .backend
+        .heartbeat(Some(db.election_config))
+        .await
+        .expect("heartbeat should recover after lock is released");
+    assert!(leader.is_some());
+}
