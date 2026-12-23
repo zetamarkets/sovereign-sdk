@@ -53,7 +53,7 @@ pub async fn setup() -> Option<(ContainerAsync<Postgres>, String, PgPool)> {
         .expect("Failed to connect writer pool");
 
     for migration in MIGRATIONS {
-        sqlx::raw_sql(migration)
+        sqlx::raw_sql(*migration)
             .execute(&writer)
             .await
             .expect("Failed to apply migration");

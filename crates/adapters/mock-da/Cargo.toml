@@ -40,7 +40,7 @@ sov-shutdown = { workspace = true, optional = true }
 sov-universal-wallet = { workspace = true, features = ["macros"] }
 
 # For storable service
-sqlx = { version = "0.8.6", features = [
+sqlx = { version = "0.9.1", features = [
     "runtime-tokio",
     "tls-rustls-ring-webpki",
     "sqlite",
