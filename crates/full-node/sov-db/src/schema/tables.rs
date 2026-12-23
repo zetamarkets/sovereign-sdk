@@ -33,8 +33,9 @@ use sov_rollup_interface::zk::aggregated_proof::{
 
 use super::types::{
     AccessoryKey, AccessoryStateValue, BatchNumber, DbHash, EventKeyNumber, EventNumber,
-    LatestFinalizedSlotSingleton, ProofUniqueId, StateRootHashId, StfInfoUniqueId, StoredBatch,
-    StoredSlot, StoredStfInfo, StoredTransaction, TxNumber,
+    LatestFinalizedSlotSingleton, LedgerPruningFloorSingleton, ProofUniqueId, StateRootHashId,
+    StfInfoUniqueId, StoredBatch, StoredLedgerFloor, StoredSlot, StoredStfInfo, StoredTransaction,
+    TxNumber,
 };
 use crate::schema::types::slot_key::SlotValue;
 use crate::schema::types::{DiscardedBlobNumber, StoredDiscardedBlob};
@@ -61,6 +62,7 @@ pub const LEDGER_TABLES: &[ColumnFamilyName] = &[
     StfInfoByNumber::table_name(),
     StfInfoMetadata::table_name(),
     EventCountByKey::table_name(),
+    LedgerPruningFloor::table_name(),
 ];
 
 /// A list of all tables used by the AccessoryDB. These tables store
@@ -229,6 +231,11 @@ define_table_with_seek_key_codec!(
 define_table_with_seek_key_codec!(
     /// A table containing a single entry with the slot number of the latest finalized slot
     (FinalizedSlots) LatestFinalizedSlotSingleton => SlotNumber
+);
+
+define_table_with_seek_key_codec!(
+    /// A table containing a single entry with the oldest history the ledger still holds
+    (LedgerPruningFloor) LedgerPruningFloorSingleton => StoredLedgerFloor
 );
 
 define_table_with_seek_key_codec!(
