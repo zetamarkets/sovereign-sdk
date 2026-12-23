@@ -174,7 +174,8 @@ where
             ExecutorEvent::AcceptedTx(contents) => {
                 let sequence_number = contents.sequence_number;
                 let tx_idx_within_batch = contents.tx_idx_within_batch;
-                let txs_to_insert = drain_consecutive_accepted_txs(contents, event_queue);
+                let txs_to_insert =
+                    drain_consecutive_accepted_txs(contents, event_queue, MAX_BULK_INSERT_BYTES);
                 if enabled!(Level::DEBUG) {
                     for tx in txs_to_insert.iter() {
                         debug!(tx_hash = %tx.accepted_tx.tx_hash, "Transaction was accepted by the sequencer");
@@ -400,18 +401,37 @@ where
     }
 }
 
+// One insert is one Postgres Bind message. A message that fills the socket's send buffer can hang
+// sqlx's TLS write (launchbadge/sqlx#4251), so it is kept well below rustls's 64 KiB buffer.
+const MAX_BULK_INSERT_BYTES: usize = 32 * 1024;
+// What a row adds to the Bind message besides the transaction's own bytes: the hash, the sequence
+// number, the index, the event type and the length prefixes.
+const BULK_INSERT_ROW_OVERHEAD_BYTES: usize = 96;
+
+fn bulk_insert_row_bytes<S: Spec, Rt: Runtime<S>>(
+    contents: &AcceptedTxEventContents<S, Rt>,
+) -> usize {
+    let tx = &contents.accepted_tx.tx;
+    let sequencing_data_len = tx.sequencing_data.as_ref().map_or(0, |data| data.len());
+    BULK_INSERT_ROW_OVERHEAD_BYTES
+        .saturating_add(tx.data.len())
+        .saturating_add(sequencing_data_len)
+}
+
 fn drain_consecutive_accepted_txs<S: Spec, Rt: Runtime<S>>(
     first_tx: AcceptedTxEventContents<S, Rt>,
     event_queue: &mut VecDeque<ExecutorEvent<S, Rt>>,
+    max_bytes: usize,
 ) -> Vec<AcceptedTxEventContents<S, Rt>> {
+    let mut bytes = bulk_insert_row_bytes(&first_tx);
     let mut txs_to_insert = vec![first_tx];
-    while let Some(next_event) = event_queue.pop_front() {
-        if let ExecutorEvent::AcceptedTx(accepted) = next_event {
-            txs_to_insert.push(accepted);
-        } else {
-            // Otherwise, put the event back and return.
-            event_queue.push_front(next_event);
+    while let Some(ExecutorEvent::AcceptedTx(next)) = event_queue.front() {
+        bytes = bytes.saturating_add(bulk_insert_row_bytes(next));
+        if bytes > max_bytes {
             break;
+        }
+        if let Some(ExecutorEvent::AcceptedTx(next)) = event_queue.pop_front() {
+            txs_to_insert.push(next);
         }
     }
     txs_to_insert
@@ -673,8 +693,11 @@ mod tests {
         // Test 1: draining from an empty queue
         {
             let first_event = create_accepted_tx_event(0);
-            let drained_txs =
-                drain_consecutive_accepted_txs(extract_contents(first_event), &mut VecDeque::new());
+            let drained_txs = drain_consecutive_accepted_txs(
+                extract_contents(first_event),
+                &mut VecDeque::new(),
+                usize::MAX,
+            );
             // We should get back the event that we passed and no others. The queue should still be empty.
             assert_eq!(drained_txs.len(), 1);
         }
@@ -683,8 +706,11 @@ mod tests {
         {
             let first_event = create_accepted_tx_event(0);
             let mut event_queue = vec![ExecutorEvent::PruneDb(0)].into();
-            let drained_txs =
-                drain_consecutive_accepted_txs(extract_contents(first_event), &mut event_queue);
+            let drained_txs = drain_consecutive_accepted_txs(
+                extract_contents(first_event),
+                &mut event_queue,
+                usize::MAX,
+            );
             // We should get back the event that we passed and no others. The queue should be untouched
             assert_eq!(drained_txs.len(), 1);
             assert_eq!(event_queue.len(), 1);
@@ -695,8 +721,11 @@ mod tests {
             let first_event = create_accepted_tx_event(0);
             let second_event = create_accepted_tx_event(1);
             let mut event_queue = vec![ExecutorEvent::PruneDb(0), second_event].into();
-            let drained_txs =
-                drain_consecutive_accepted_txs(extract_contents(first_event), &mut event_queue);
+            let drained_txs = drain_consecutive_accepted_txs(
+                extract_contents(first_event),
+                &mut event_queue,
+                usize::MAX,
+            );
             // We should get back the event that we passed and no others. The queue should be untouched
             assert_eq!(drained_txs.len(), 1);
             assert_eq!(event_queue.len(), 2);
@@ -708,8 +737,11 @@ mod tests {
             let mut event_queue = events;
             // Put a non-accepted tx in the middle of the queue
             event_queue.insert(500, ExecutorEvent::PruneDb(0));
-            let drained_txs =
-                drain_consecutive_accepted_txs(extract_contents(first_event), &mut event_queue);
+            let drained_txs = drain_consecutive_accepted_txs(
+                extract_contents(first_event),
+                &mut event_queue,
+                usize::MAX,
+            );
             // We should drain events at index 0..499 (so 500 of them) plus the "first" event
             assert_eq!(drained_txs.len(), 501);
             assert_eq!(event_queue.len(), 501); // There should be 501 events in the queue - one prune and the remaining 500 accept txs
@@ -727,6 +759,7 @@ mod tests {
             let drained_txs = drain_consecutive_accepted_txs(
                 extract_contents(create_accepted_tx_event(0)),
                 &mut event_queue,
+                usize::MAX,
             );
             assert_eq!(drained_txs.len(), 501);
             assert_eq!(event_queue.len(), 0);
@@ -738,6 +771,26 @@ mod tests {
                     i + 500
                 );
             }
+        }
+
+        // A byte cap splits a run of transactions, and the first one is always taken
+        {
+            let mut event_queue = (1..10).map(create_accepted_tx_event).collect();
+            let drained_txs = drain_consecutive_accepted_txs(
+                extract_contents(create_accepted_tx_event(0)),
+                &mut event_queue,
+                3 * BULK_INSERT_ROW_OVERHEAD_BYTES,
+            );
+            assert_eq!(drained_txs.len(), 3);
+            assert_eq!(event_queue.len(), 7);
+
+            let drained_txs = drain_consecutive_accepted_txs(
+                extract_contents(create_accepted_tx_event(0)),
+                &mut event_queue,
+                0,
+            );
+            assert_eq!(drained_txs.len(), 1);
+            assert_eq!(event_queue.len(), 7);
         }
     }
 }
